@@ -51,7 +51,14 @@ export async function GET(_request: Request, context: RouteContext<"/api/admin/[
       WHERE u.role = 'CUSTOMER' ORDER BY u.created_at DESC LIMIT 200
     ` });
     if (resource === "services") return Response.json({ items: await db()`SELECT id, name, description, duration_minutes, active FROM services ORDER BY name` });
-    if (resource === "hours") return Response.json({ items: await db()`SELECT weekday, opens_at::text, closes_at::text, slot_minutes FROM business_hours ORDER BY weekday` });
+    if (resource === "hours") return Response.json({ items: await db()`
+      SELECT weekday, ARRAY(
+        SELECT to_char(item.start_time, 'HH24:MI')
+        FROM unnest(start_times) AS item(start_time)
+        ORDER BY item.start_time
+      ) AS start_times
+      FROM business_hours ORDER BY weekday
+    ` });
     if (resource === "exceptions") return Response.json({ items: await db()`SELECT id, starts_at, ends_at, kind, note FROM business_exceptions ORDER BY starts_at DESC LIMIT 200` });
     if (resource === "reviews") {
       const status = new URL(_request.url).searchParams.get("status");
@@ -117,12 +124,6 @@ export async function PATCH(request: Request, context: RouteContext<"/api/admin/
       const { id, name, description, durationMinutes, active } = z.object({ id: z.uuid(), name: z.string().trim().min(1).max(100), description: z.string().trim().max(500), durationMinutes: z.number().int().min(15).max(480), active: z.boolean() }).parse(input);
       await db()`UPDATE services SET name = ${name}, description = ${description}, duration_minutes = ${durationMinutes}, active = ${active}, updated_at = now() WHERE id = ${id}`;
       return Response.json({ message: "Servicio actualizado" });
-    }
-    if (resource === "hours") {
-      const { weekday, opensAt, closesAt, slotMinutes } = z.object({ weekday: z.number().int().min(0).max(6), opensAt: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable(), closesAt: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable(), slotMinutes: z.number().int().min(15).max(480) }).parse(input);
-      if ((opensAt === null) !== (closesAt === null) || (opensAt && closesAt && opensAt >= closesAt)) return errorResponse("Horario inválido", 400);
-      await db()`UPDATE business_hours SET opens_at = ${opensAt}, closes_at = ${closesAt}, slot_minutes = ${slotMinutes} WHERE weekday = ${weekday}`;
-      return Response.json({ message: "Horario actualizado" });
     }
     if (resource === "reviews") {
       const { id, status } = z.object({ id: z.uuid(), status: z.enum(["PENDING", "APPROVED", "REJECTED"]) }).parse(input);

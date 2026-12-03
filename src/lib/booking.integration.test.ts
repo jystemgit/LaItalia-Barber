@@ -7,6 +7,7 @@ import { DateTime } from "luxon";
 import { db } from "./db";
 import { availableSlots, cancelCustomerBooking, createBooking, syncBooking, updateBookingStatus } from "./booking";
 import { businessZone, calendarEventId, createCalendarEvent, googleBusy } from "./calendar";
+import { GET as getAvailability } from "../app/api/availability/route";
 import { verifyEmail, resetPassword, register } from "./auth";
 import { encrypt, hashToken, randomToken } from "./security";
 
@@ -69,20 +70,32 @@ test("PostgreSQL: tokens, horarios y dos reservas concurrentes", { skip: !proces
     const serviceDurations = await sql`SELECT name, duration_minutes FROM services ORDER BY name`;
     assert.deepEqual(serviceDurations.map((row) => [row.name, Number(row.duration_minutes)]), [["Barba", 40], ["Corte", 60], ["Corte + barba", 90]]);
     const expectedWeeklyStarts = [
-      ["12:30", "14:30", "16:00", "17:30"],
-      ["10:30", "12:30", "14:30", "16:00"],
-      ["12:30", "14:30", "16:00"],
-      ["10:30", "12:30", "14:30", "16:00"],
-      ["12:30", "14:30", "16:00", "17:30"],
-      ["10:30", "12:30", "14:30", "16:00"],
+      ["11:30", "13:00", "14:30", "16:00", "17:30", "19:00"],
+      ["10:00", "11:30", "13:00", "14:30", "16:00", "17:30"],
+      ["11:30", "13:00", "14:30", "16:00"],
+      ["10:00", "11:30", "13:00", "14:30", "16:00", "17:30"],
+      ["11:30", "13:00", "14:30", "16:00", "17:30"],
+      ["10:00", "11:30", "13:00", "14:30", "16:00"],
+      [],
     ];
     for (const [offset, expectedStarts] of expectedWeeklyStarts.entries()) {
       const date = DateTime.fromISO(monday, { zone: businessZone }).plus({ days: offset }).toISODate()!;
       assert.deepEqual((await availableSlots(date, serviceId)).slots.map((slot) => slot.time), expectedStarts);
+      const response = await getAvailability(new Request(`http://localhost/api/availability?date=${date}&serviceId=${serviceId}`));
+      assert.equal(response.status, 200);
+      assert.deepEqual((await response.json() as { slots: string[] }).slots, expectedStarts);
     }
     const wednesday = DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 2 }).toISODate()!;
     assert.equal(await createBooking(firstId!, wednesday, "17:30", serviceId), null, "miércoles a las 17:30 no permite reservar directamente");
     assert.deepEqual((await availableSlots(sunday, serviceId)).slots, [], "domingo permanece cerrado");
+    assert.equal(await createBooking(firstId!, monday, "12:30", serviceId), null, "el horario semanal anterior ya no permite reservar");
+    const validBooking = await createBooking(firstId!, monday, "11:30", serviceId);
+    assert.equal(typeof validBooking, "string", "un inicio nuevo autorizado permite reservar");
+    if (typeof validBooking === "string") {
+      const storedBooking = await sql`SELECT starts_at FROM bookings WHERE id = ${validBooking}`;
+      assert.equal(DateTime.fromJSDate(storedBooking[0].starts_at).setZone(businessZone).toFormat("HH:mm"), "11:30");
+      assert.ok(await cancelCustomerBooking(firstId!, validBooking));
+    }
 
     const cancellationBase = DateTime.now().plus({ days: 35 });
     async function addBooking(customerId: string, status: string, startsAt: DateTime) {
@@ -131,43 +144,47 @@ test("PostgreSQL: tokens, horarios y dos reservas concurrentes", { skip: !proces
     await sql`UPDATE bookings SET status = 'CANCELLED' WHERE id = ${foreignBookingId}`;
 
     assert.deepEqual((await availableSlots(sunday, serviceId)).slots, []);
-    const sundayOpen = DateTime.fromISO(sunday, { zone: businessZone }).set({ hour: 10, minute: 30 });
+    const sundayOpen = DateTime.fromISO(sunday, { zone: businessZone }).set({ hour: 10, minute: 0 });
     const special = await sql`INSERT INTO business_exceptions (starts_at, ends_at, kind, note) VALUES (${sundayOpen.toJSDate()}, ${sundayOpen.plus({ minutes: 90 }).toJSDate()}, 'SPECIAL', 'prueba temporal') RETURNING id`;
-    assert.deepEqual((await availableSlots(sunday, serviceId)).slots.map((slot) => slot.time), ["10:30"]);
+    assert.deepEqual((await availableSlots(sunday, serviceId)).slots.map((slot) => slot.time), ["10:00"]);
     await sql`DELETE FROM business_exceptions WHERE id = ${special[0].id}`;
+    const blockedStart = DateTime.fromISO(monday, { zone: businessZone }).set({ hour: 11, minute: 30 });
+    const blocked = await sql`INSERT INTO business_exceptions (starts_at, ends_at, kind, note) VALUES (${blockedStart.toJSDate()}, ${blockedStart.plus({ minutes: 90 }).toJSDate()}, 'BLOCK', 'prueba temporal') RETURNING id`;
+    assert.ok(!(await availableSlots(monday, serviceId)).slots.some((slot) => slot.time === "11:30"), "un bloqueo sigue excluyendo el horario");
+    await sql`DELETE FROM business_exceptions WHERE id = ${blocked[0].id}`;
     assert.deepEqual((await availableSlots(monday, serviceId)).slots.map((item) => item.time), expectedWeeklyStarts[0]);
-    assert.equal(await createBooking(firstId!, monday, "13:00", serviceId), null, "no se permiten inicios fuera de la lista semanal");
+    assert.equal(await createBooking(firstId!, monday, "12:30", serviceId), null, "no se permiten inicios fuera de la lista semanal");
     await sql`UPDATE services SET duration_minutes = 120 WHERE id = ${serviceId}`;
     const longerSlots = await availableSlots(monday, serviceId);
-    assert.deepEqual(longerSlots.slots.map((slot) => slot.time), ["12:30", "14:30", "17:30"]);
+    assert.deepEqual(longerSlots.slots.map((slot) => slot.time), ["11:30", "14:30", "17:30"]);
     assert.ok(longerSlots.slots.every((slot) => slot.endsAt.getTime() - slot.startsAt.getTime() === 120 * 60 * 1000));
     await sql`UPDATE services SET duration_minutes = 90 WHERE id = ${serviceId}`;
 
     const tuesday = DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 1 }).toISODate()!;
     for (const status of ["PENDING", "CONFIRMED"]) {
-      const activeId = await addBooking(firstId!, status, DateTime.fromISO(monday, { zone: businessZone }).set({ hour: 12, minute: 30 }));
-      assert.deepEqual(await createBooking(firstId!, monday, "12:30", serviceId), { reason: "ACTIVE_BOOKING" }, `${status} futura comunica la reserva activa incluso en el mismo slot`);
-      assert.deepEqual(await createBooking(firstId!, tuesday, "12:30", serviceId), { reason: "ACTIVE_BOOKING" }, `${status} futura bloquea una segunda reserva`);
+      const activeId = await addBooking(firstId!, status, DateTime.fromISO(monday, { zone: businessZone }).set({ hour: 11, minute: 30 }));
+      assert.deepEqual(await createBooking(firstId!, monday, "11:30", serviceId), { reason: "ACTIVE_BOOKING" }, `${status} futura comunica la reserva activa incluso en el mismo slot`);
+      assert.deepEqual(await createBooking(firstId!, tuesday, "11:30", serviceId), { reason: "ACTIVE_BOOKING" }, `${status} futura bloquea una segunda reserva`);
       await sql`UPDATE bookings SET status = 'CANCELLED' WHERE id = ${activeId}`;
     }
 
     const expiredConfirmed = await addBooking(firstId!, "CONFIRMED", DateTime.now().minus({ hours: 5 }));
-    const afterExpired = await createBooking(firstId!, tuesday, "12:30", serviceId);
+    const afterExpired = await createBooking(firstId!, tuesday, "11:30", serviceId);
     assert.equal(typeof afterExpired, "string", "una reserva CONFIRMED vencida no bloquea otra");
     if (typeof afterExpired === "string") await sql`UPDATE bookings SET status = 'CANCELLED' WHERE id = ${afterExpired}`;
     await sql`UPDATE bookings SET status = 'CANCELLED' WHERE id = ${expiredConfirmed}`;
 
     for (const status of ["CANCELLED", "COMPLETED", "NO_SHOW"]) {
       const inactiveId = await addBooking(firstId!, status, DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 7 }).set({ hour: 12, minute: 30 }));
-      const afterInactive = await createBooking(firstId!, tuesday, "12:30", serviceId);
+      const afterInactive = await createBooking(firstId!, tuesday, "11:30", serviceId);
       assert.equal(typeof afterInactive, "string", `${status} no bloquea una nueva reserva`);
       if (typeof afterInactive === "string") await sql`UPDATE bookings SET status = 'CANCELLED' WHERE id = ${afterInactive}`;
       await sql`UPDATE bookings SET status = 'CANCELLED' WHERE id = ${inactiveId}`;
     }
 
     const sameCustomerResults = await Promise.all([
-      createBooking(firstId!, monday, "12:30", serviceId),
-      createBooking(firstId!, tuesday, "12:30", serviceId),
+      createBooking(firstId!, monday, "11:30", serviceId),
+      createBooking(firstId!, tuesday, "11:30", serviceId),
     ]);
     assert.equal(sameCustomerResults.filter((result) => typeof result === "string").length, 1, "dos solicitudes simultáneas del cliente crean como máximo una reserva");
     assert.equal(sameCustomerResults.filter((result) => result && typeof result !== "string" && result.reason === "ACTIVE_BOOKING").length, 1);
@@ -182,7 +199,7 @@ test("PostgreSQL: tokens, horarios y dos reservas concurrentes", { skip: !proces
       assert.equal(await updateBookingStatus(noShowId, "NO_SHOW", firstId!), true);
     }
     assert.equal((await sql`SELECT count(*)::int AS count FROM customer_no_shows WHERE customer_id = ${thirdId!}`)[0].count, 4);
-    const beforeThreshold = await createBooking(thirdId!, DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 14 }).toISODate()!, "12:30", serviceId);
+    const beforeThreshold = await createBooking(thirdId!, DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 14 }).toISODate()!, "11:30", serviceId);
     assert.equal(typeof beforeThreshold, "string", "menos de cinco inasistencias no suspende");
     if (typeof beforeThreshold === "string") await sql`UPDATE bookings SET status = 'CANCELLED' WHERE id = ${beforeThreshold}`;
 
@@ -198,11 +215,11 @@ test("PostgreSQL: tokens, horarios y dos reservas concurrentes", { skip: !proces
     assert.equal(firstSuspension[0].no_show_count, 5);
     assert.equal(firstSuspension[0].exact_duration, true);
 
-    const duringSuspension = await createBooking(thirdId!, DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 21 }).toISODate()!, "12:30", serviceId);
+    const duringSuspension = await createBooking(thirdId!, DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 21 }).toISODate()!, "11:30", serviceId);
     assert.equal(typeof duringSuspension, "object");
     assert.equal(duringSuspension && typeof duringSuspension !== "string" ? duringSuspension.reason : null, "SUSPENDED");
     await sql`UPDATE customer_suspensions SET starts_at = now() - interval '2 months', suspended_until = now() - interval '1 second' WHERE customer_id = ${thirdId!} AND no_show_count = 5`;
-    const afterSuspension = await createBooking(thirdId!, DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 21 }).toISODate()!, "12:30", serviceId);
+    const afterSuspension = await createBooking(thirdId!, DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 21 }).toISODate()!, "11:30", serviceId);
     assert.equal(typeof afterSuspension, "string", "al vencer la suspensión se permite reservar");
     if (typeof afterSuspension === "string") await sql`UPDATE bookings SET status = 'CANCELLED' WHERE id = ${afterSuspension}`;
     assert.equal((await sql`SELECT count(*)::int AS count FROM customer_no_shows WHERE customer_id = ${thirdId!}`)[0].count, 5, "el historial no se reinicia al vencer la suspensión");
@@ -226,7 +243,7 @@ test("PostgreSQL: tokens, horarios y dos reservas concurrentes", { skip: !proces
       WHERE customer_id = ${thirdId!} AND suspended_until > now()
     `;
     assert.equal(activeSuspensions[0].count, 2, "el escenario tiene dos suspensiones vigentes");
-    const withMultipleSuspensions = await createBooking(thirdId!, DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 28 }).toISODate()!, "12:30", serviceId);
+    const withMultipleSuspensions = await createBooking(thirdId!, DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 28 }).toISODate()!, "11:30", serviceId);
     assert.equal(withMultipleSuspensions && typeof withMultipleSuspensions !== "string" ? withMultipleSuspensions.reason : null, "SUSPENDED");
     assert.equal(
       withMultipleSuspensions && typeof withMultipleSuspensions !== "string" && withMultipleSuspensions.reason === "SUSPENDED" ? withMultipleSuspensions.until.getTime() : null,
@@ -234,7 +251,7 @@ test("PostgreSQL: tokens, horarios y dos reservas concurrentes", { skip: !proces
       "la lógica devuelve el vencimiento más lejano entre suspensiones vigentes",
     );
     await sql`UPDATE customer_suspensions SET starts_at = now() - interval '2 months', suspended_until = now() - interval '1 second' WHERE customer_id = ${thirdId!}`;
-    const afterAllSuspensions = await createBooking(thirdId!, DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 35 }).toISODate()!, "12:30", serviceId);
+    const afterAllSuspensions = await createBooking(thirdId!, DateTime.fromISO(monday, { zone: businessZone }).plus({ days: 35 }).toISODate()!, "11:30", serviceId);
     assert.equal(typeof afterAllSuspensions, "string", "cuando vencen todas las suspensiones el cliente puede reservar");
     if (typeof afterAllSuspensions === "string") await sql`UPDATE bookings SET status = 'CANCELLED' WHERE id = ${afterAllSuspensions}`;
 
@@ -244,7 +261,7 @@ test("PostgreSQL: tokens, horarios y dos reservas concurrentes", { skip: !proces
     ]);
     const accepted = results.filter((result) => result.status === "fulfilled" && result.value !== null);
     assert.equal(accepted.length, 1, "solo una reserva del mismo slot puede confirmarse");
-    assert.deepEqual((await availableSlots(monday, serviceId)).slots.map((item) => item.time), ["12:30", "16:00", "17:30"]);
+    assert.deepEqual((await availableSlots(monday, serviceId)).slots.map((item) => item.time), ["11:30", "13:00", "16:00", "17:30", "19:00"]);
     const winnerIndex = results.findIndex((result) => result.status === "fulfilled" && typeof result.value === "string");
     const availableCustomerId = winnerIndex === 0 ? secondId! : firstId!;
     const availableSlotBooking = await createBooking(availableCustomerId, monday, "16:00", serviceId);
@@ -317,6 +334,44 @@ test("PostgreSQL: tokens, horarios y dos reservas concurrentes", { skip: !proces
     }
     await sql`DELETE FROM pending_users WHERE email IN (${email}, ${secondEmail}, ${thirdEmail}, ${expiredEmail})`;
   }
+});
+
+test("PostgreSQL: migración 008 actualiza horarios sin alterar reservas ni excepciones", { skip: !process.env.DATABASE_URL && "DATABASE_URL no configurada" }, async () => {
+  const migration = await readFile(new URL("../../db/migrations/008_weekly_booking_calendar.sql", import.meta.url), "utf8");
+  await db().begin(async (transaction) => {
+    await transaction`CREATE TEMP TABLE business_hours (weekday integer PRIMARY KEY, start_times time[] NOT NULL) ON COMMIT DROP`;
+    await transaction`CREATE TEMP TABLE bookings (id integer PRIMARY KEY, status text NOT NULL) ON COMMIT DROP`;
+    await transaction`CREATE TEMP TABLE business_exceptions (id integer PRIMARY KEY, kind text NOT NULL) ON COMMIT DROP`;
+    await transaction`INSERT INTO business_hours (weekday, start_times) VALUES
+      (0, '{}'::time[]), (1, '{}'::time[]), (2, '{}'::time[]), (3, '{}'::time[]),
+      (4, '{}'::time[]), (5, '{}'::time[]), (6, '{}'::time[])`;
+    await transaction`INSERT INTO bookings (id, status) VALUES (1, 'CONFIRMED')`;
+    await transaction`INSERT INTO business_exceptions (id, kind) VALUES (1, 'BLOCK')`;
+
+    const bookingsBefore = await transaction`SELECT id, status FROM bookings ORDER BY id`;
+    const exceptionsBefore = await transaction`SELECT id, kind FROM business_exceptions ORDER BY id`;
+    await transaction.unsafe(migration);
+
+    const schedules = await transaction`
+      SELECT weekday, ARRAY(
+        SELECT to_char(item.start_time, 'HH24:MI')
+        FROM unnest(start_times) AS item(start_time)
+        ORDER BY item.start_time
+      ) AS start_times
+      FROM business_hours ORDER BY weekday
+    `;
+    assert.deepEqual(schedules.map((row) => [Number(row.weekday), row.start_times]), [
+      [0, []],
+      [1, ["11:30", "13:00", "14:30", "16:00", "17:30", "19:00"]],
+      [2, ["10:00", "11:30", "13:00", "14:30", "16:00", "17:30"]],
+      [3, ["11:30", "13:00", "14:30", "16:00"]],
+      [4, ["10:00", "11:30", "13:00", "14:30", "16:00", "17:30"]],
+      [5, ["11:30", "13:00", "14:30", "16:00", "17:30"]],
+      [6, ["10:00", "11:30", "13:00", "14:30", "16:00"]],
+    ]);
+    assert.deepEqual(await transaction`SELECT id, status FROM bookings ORDER BY id`, bookingsBefore);
+    assert.deepEqual(await transaction`SELECT id, kind FROM business_exceptions ORDER BY id`, exceptionsBefore);
+  });
 });
 
 test("PostgreSQL: migración 007 backfillea inasistencias y suspensiones históricas", { skip: !process.env.DATABASE_URL && "DATABASE_URL no configurada" }, async () => {
