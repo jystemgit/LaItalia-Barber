@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import { DateTime } from "luxon";
 
 type Resource = "dashboard" | "bookings" | "customers" | "services" | "hours" | "exceptions" | "calendar" | "reviews";
-type Item = Record<string, string | number | boolean | null>;
+type Item = Record<string, string | number | boolean | string[] | null>;
 const tabs: { key: Resource; label: string }[] = [
   { key: "dashboard", label: "Resumen" }, { key: "bookings", label: "Reservas" },
   { key: "customers", label: "Clientes" }, { key: "services", label: "Servicios" },
@@ -94,12 +94,13 @@ export default function AdminDashboard() {
         <h3>Nuevo servicio</h3><form className="app-form" onSubmit={(event) => submit(event, "services", "POST", (values) => ({ ...values, durationMinutes: Number(values.durationMinutes) }))}>
           <label>Nombre<input name="name" required /></label><label>Descripción<input name="description" required /></label><label>Duración (min)<input name="durationMinutes" type="number" min="15" max="480" required /></label><button type="submit">Crear servicio</button>
         </form></>}
-      {tab === "hours" && <><h2>Horarios</h2>{items.map((item) => <form className="app-row app-form" key={text(item.weekday)} onSubmit={(event) => submit(event, "hours", "PATCH", (values) => ({ weekday: item.weekday, opensAt: values.opensAt || null, closesAt: values.closesAt || null, slotMinutes: Number(values.slotMinutes) }))}>
-        <strong>{["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"][Number(item.weekday)]}</strong>
-        <label>Abre<input name="opensAt" type="time" defaultValue={item.opens_at ? String(item.opens_at).slice(0, 5) : ""} /></label>
-        <label>Cierra<input name="closesAt" type="time" defaultValue={item.closes_at ? String(item.closes_at).slice(0, 5) : ""} /></label>
-        <label>Intervalo (min)<input name="slotMinutes" type="number" min="15" max="480" defaultValue={Number(item.slot_minutes)} required /></label><button type="submit">Guardar horario</button>
-      </form>)}</>}
+      {tab === "hours" && <><h2>Horarios semanales</h2>{items.map((item) => {
+        const times = Array.isArray(item.start_times) ? item.start_times : [];
+        return <article className="app-row" key={text(item.weekday)}>
+          <strong>{["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"][Number(item.weekday)]}</strong>
+          <span>{times.length ? times.map((time) => String(time).slice(0, 5)).join(", ") : "Cerrado"}</span>
+        </article>;
+      })}</>}
       {tab === "exceptions" && <><h2>Excepciones y bloqueos</h2>{items.map((item) => <p className="app-row" key={text(item.id)}>{text(item.kind)} · {localDate(item.starts_at)} a {localDate(item.ends_at)} · {text(item.note)} <button type="button" onClick={() => void mutate("exceptions", "DELETE", { id: item.id })}>Eliminar</button></p>)}
         <h3>Agregar excepción</h3><form className="app-form" onSubmit={(event) => submit(event, "exceptions", "POST", (values) => ({ startsAt: DateTime.fromISO(String(values.startsAt), { zone: "America/Argentina/Buenos_Aires" }).toUTC().toISO(), endsAt: DateTime.fromISO(String(values.endsAt), { zone: "America/Argentina/Buenos_Aires" }).toUTC().toISO(), kind: values.kind, note: values.note }))}>
           <label>Inicio<input name="startsAt" type="datetime-local" required /></label><label>Fin<input name="endsAt" type="datetime-local" required /></label>

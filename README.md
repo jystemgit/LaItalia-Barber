@@ -57,7 +57,7 @@ npm run db:migrate
 npm run dev
 ```
 
-El esquema crea horarios reales iniciales: lunes a sábado 10:30-16:30, intervalos de 90 minutos, domingo cerrado, y los tres servicios confirmados con duración inicial configurable de 90 minutos. No crea usuarios, testimonios ni precios. `npm run db:migrate` registra versiones en `schema_migrations` y es idempotente. Para crear el primer propietario, configurar temporalmente `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_FIRST_NAME`, `ADMIN_LAST_NAME`, `ADMIN_PHONE` y ejecutar `npm run db:admin`. Un email existente jamás se convierte en admin mediante ese comando.
+Las migraciones configuran el calendario semanal efectivo en `business_hours.start_times`: lunes 11:30, 13:00, 14:30, 16:00, 17:30 y 19:00; martes y jueves 10:00, 11:30, 13:00, 14:30, 16:00 y 17:30; miércoles 11:30, 13:00, 14:30 y 16:00; viernes 11:30, 13:00, 14:30, 16:00 y 17:30; sábado 10:00, 11:30, 13:00, 14:30 y 16:00; domingo cerrado. Los tres servicios tienen duración configurable. No crea usuarios, testimonios ni precios. `npm run db:migrate` registra versiones en `schema_migrations` y es idempotente. Para crear el primer propietario, configurar temporalmente `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_FIRST_NAME`, `ADMIN_LAST_NAME`, `ADMIN_PHONE` y ejecutar `npm run db:admin`. Un email existente jamás se convierte en admin mediante ese comando.
 
 ## Variables
 
@@ -97,7 +97,7 @@ npm run build
 - [ ] Activar Google Calendar API, OAuth consent y redirect URI; configurar los tres secretos de Google.
 - [ ] Conectar Calendar desde admin, elegir calendario editable, comprobar freeBusy, creación, cancelación y retry con eventos reales. Sin credenciales no se puede afirmar que Google funcione end-to-end.
 - [ ] Registrar, recibir verificación, entrar, recuperar contraseña y probar reservas/cancelación reales en desktop, tablet y mobile.
-- [ ] Comprobar hora local de Bahía Blanca, cuatro turnos diarios, domingo cerrado y exceptions; revisar horarios/duraciones comerciales con el dueño.
+- [ ] Comprobar hora local de Bahía Blanca, el calendario semanal configurado, domingo cerrado y exceptions; revisar horarios/duraciones comerciales con el dueño.
 - [ ] Confirmar entrega de correos y cron diario en el entorno desplegado; monitorear `calendar_sync_status=FAILED` y logs.
 - [ ] Reemplazar fotografías editoriales por material autorizado real antes de presentar la galería como trabajos propios.
 
